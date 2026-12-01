@@ -11,6 +11,7 @@ $DB = [
 
 set_time_limit(0);
 const BACKUP_DIR = __DIR__ . '/backups';
+const PER_PAGE = 100;
 if (!is_dir(BACKUP_DIR)) mkdir(BACKUP_DIR, 0777, true);
 
 function db(): PDO {
@@ -53,6 +54,14 @@ function verify($f) {
     }
     fclose($h);
     return $r;
+}
+function purl($page, $q, $p) { return '?page=' . $page . ($q !== '' ? '&q=' . urlencode($q) : '') . '&p=' . $p; }
+function pagelist($cur, $last) {
+    $set = array_unique(array_filter([1, $last, $cur - 2, $cur - 1, $cur, $cur + 1, $cur + 2], fn($n) => $n >= 1 && $n <= $last));
+    sort($set);
+    $out = []; $prev = 0;
+    foreach ($set as $n) { if ($prev && $n - $prev > 1) $out[] = '...'; $out[] = $n; $prev = $n; }
+    return $out;
 }
 function size($b) { return $b >= 1048576 ? round($b / 1048576, 1) . ' MB' : round($b / 1024, 1) . ' KB'; }
 
@@ -229,15 +238,19 @@ try { $pdo = db(); } catch (Throwable $x) { $connErr = dberr($x); }
 <?php elseif (isset($E[$page])):
     $ent = $E[$page];
     $q = trim($_GET['q'] ?? '');
-    $pg = max(1, (int)($_GET['p'] ?? 1));
-    $sql = str_replace(['{W}', '{L}'], [$q === '' ? '' : 'WHERE ' . $ent['where'], 'LIMIT 11 OFFSET ' . (($pg - 1) * 10)], $ent['sql']);
+    $per = PER_PAGE;
+    $tbl = $page === 'transactions' ? 'borrow_transactions' : $page;
+    $W = $q === '' ? '' : 'WHERE ' . $ent['where'];
     $par = [];
     if ($q !== '') { $par[':like'] = "%$q%"; if (strpos($ent['where'], ':q') !== false) $par[':q'] = $q; }
-    try { $st = $pdo->prepare($sql); $st->execute($par); $rows = $st->fetchAll(); }
-    catch (Throwable $x) { $rows = []; echo '<div class="msg err">' . e(dberr($x)) . '</div>'; }
-    $more = count($rows) > 10;
-    $rows = array_slice($rows, 0, 10);
-    $tbl = $page === 'transactions' ? 'borrow_transactions' : $page;
+    $rows = []; $total = 0; $pages = 1; $pg = 1;
+    try {
+        $c = $pdo->prepare("SELECT COUNT(*) FROM $tbl $W"); $c->execute($par); $total = (int)$c->fetchColumn();
+        $pages = max(1, (int)ceil($total / $per));
+        $pg = min($pages, max(1, (int)($_GET['p'] ?? 1)));
+        $sql = str_replace(['{W}', '{L}'], [$W, 'LIMIT ' . $per . ' OFFSET ' . (($pg - 1) * $per)], $ent['sql']);
+        $st = $pdo->prepare($sql); $st->execute($par); $rows = $st->fetchAll();
+    } catch (Throwable $x) { $rows = []; echo '<div class="msg err">' . e(dberr($x)) . '</div>'; }
     $est = (int)$pdo->query('SELECT reltuples::bigint FROM pg_class WHERE relname = ' . $pdo->quote($tbl))->fetchColumn(); ?>
     <header class="pagehead"><h1><?= e($ent['title']) ?></h1><span class="count"><?= number_format($est) ?> records</span></header>
     <p class="lead">Add, edit and delete run through the stored procedures sp_insert_<?= $ent['proc'] ?>, sp_update_<?= $ent['proc'] ?> and sp_delete_<?= $ent['proc'] ?> inside a transaction.</p>
@@ -275,11 +288,26 @@ try { $pdo = db(); } catch (Throwable $x) { $connErr = dberr($x); }
         <?php if (!$rows): ?><tr><td colspan="<?= count($ent['cols']) + 1 ?>" class="empty">Nothing found. Add a record above or clear the search.</td></tr><?php endif; ?>
         </tbody>
     </table></div>
-    <div class="pager">
-        <?php if ($pg > 1): ?><a class="btn ghost sm" href="?page=<?= $page ?>&q=<?= urlencode($q) ?>&p=<?= $pg - 1 ?>">Previous</a><?php endif; ?>
-        <span>Page <?= $pg ?></span>
-        <?php if ($more): ?><a class="btn ghost sm" href="?page=<?= $page ?>&q=<?= urlencode($q) ?>&p=<?= $pg + 1 ?>">Next</a><?php endif; ?>
+    <?php if ($total > 0): $from = ($pg - 1) * $per + 1; $to = $from + count($rows) - 1; ?>
+    <div class="pager" role="navigation" aria-label="Pagination">
+        <span class="pinfo">Showing <?= number_format($from) ?>&ndash;<?= number_format($to) ?> of <?= number_format($total) ?><?= $q !== '' ? ' matches' : '' ?></span>
+        <?php if ($pages > 1): ?>
+        <div class="pages">
+            <?php if ($pg > 1): ?><a class="pg" href="<?= purl($page, $q, $pg - 1) ?>" rel="prev">&lsaquo; Prev</a><?php else: ?><span class="pg off">&lsaquo; Prev</span><?php endif; ?>
+            <?php foreach (pagelist($pg, $pages) as $n): ?>
+                <?php if ($n === '...'): ?><span class="gap">&hellip;</span>
+                <?php elseif ($n === $pg): ?><span class="pg cur" aria-current="page"><?= $n ?></span>
+                <?php else: ?><a class="pg" href="<?= purl($page, $q, $n) ?>"><?= $n ?></a><?php endif; ?>
+            <?php endforeach; ?>
+            <?php if ($pg < $pages): ?><a class="pg" href="<?= purl($page, $q, $pg + 1) ?>" rel="next">Next &rsaquo;</a><?php else: ?><span class="pg off">Next &rsaquo;</span><?php endif; ?>
+        </div>
+        <?php if ($pages > 7): ?>
+        <form method="get" class="jump"><input type="hidden" name="page" value="<?= $page ?>"><?php if ($q !== ''): ?><input type="hidden" name="q" value="<?= e($q) ?>"><?php endif; ?>
+            <input type="number" name="p" min="1" max="<?= $pages ?>" placeholder="Page" aria-label="Go to page" required><button class="btn ghost sm">Go</button></form>
+        <?php endif; ?>
+        <?php endif; ?>
     </div>
+    <?php endif; ?>
 
 <?php else:
     $files = glob(BACKUP_DIR . '/*.sql') ?: [];
@@ -316,7 +344,7 @@ try { $pdo = db(); } catch (Throwable $x) { $connErr = dberr($x); }
     </table></div>
     <?php if ($autodl && bfile($autodl)): ?><iframe src="?dl=<?= urlencode($autodl) ?>" hidden></iframe><?php endif; ?>
 <?php endif; ?>
-</main>
+</main> 
 <div class="busy" id="busy" hidden><div><i></i><p id="busyText">Working...</p></div></div>
 <script src="script.js?v=<?= filemtime(__DIR__ . '/script.js') ?>"></script>
 </body>
